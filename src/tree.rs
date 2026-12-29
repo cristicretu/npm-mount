@@ -72,6 +72,24 @@ impl PackageTree {
         let mut bin_count = 0usize;
 
         for pkg in packages {
+            // Its files came with the tarball of the package around it; only its commands are missing.
+            if pkg.bundled {
+                let Some(pkg_root_id) = builder.find_dir(&pkg.install_path) else {
+                    continue;
+                };
+                package_count += 1;
+                for (cmd, rel_target) in &pkg.bin {
+                    let clean = rel_target.trim_start_matches("./");
+                    if builder.make_executable(pkg_root_id, clean)
+                        && builder.insert_bin_link(&pkg.install_path, cmd, clean)
+                    {
+                        bin_count += 1;
+                        symlink_count += 1;
+                    }
+                }
+                continue;
+            }
+
             let Some(manifest) = manifests.get(&pkg.cache_key()) else {
                 continue;
             };
@@ -101,21 +119,10 @@ impl PackageTree {
             }
 
             // Synthesize `.bin/<cmd>` symlinks in the enclosing `node_modules/.bin/`.
-            if !bin_targets.is_empty() {
-                let (bin_dir_path, pkg_rel_from_nm) = match pkg.install_path.rsplit_once("/node_modules/") {
-                    Some((prefix, tail)) => (format!("{prefix}/node_modules/.bin"), tail),
-                    None => (".bin".to_string(), pkg.install_path.as_str()),
-                };
-                let bin_dir_id = builder.ensure_dir_path(&bin_dir_path);
-
-                for (cmd, rel_target) in bin_targets {
-                    // Relative symlink target from `.bin/<cmd>` is `../<pkg>/<rel_target>`.
-                    let link_target = format!("../{pkg_rel_from_nm}/{rel_target}");
-                    // Don't overwrite an already-placed top-level bin shim.
-                    if builder.insert_symlink_if_absent(bin_dir_id, cmd, &link_target) {
-                        bin_count += 1;
-                        symlink_count += 1;
-                    }
+            for (cmd, rel_target) in bin_targets {
+                if builder.insert_bin_link(&pkg.install_path, cmd, rel_target) {
+                    bin_count += 1;
+                    symlink_count += 1;
                 }
             }
         }
@@ -213,6 +220,45 @@ impl TreeBuilder {
             cur = self.ensure_dir_child(cur, seg);
         }
         cur
+    }
+
+    fn find(&self, base: u32, rel_path: &str) -> Option<u32> {
+        rel_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .try_fold(base, |cur, seg| match &self.nodes[cur as usize].kind {
+                BuildNodeKind::Dir(map) => map.get(seg).copied(),
+                _ => None,
+            })
+    }
+
+    fn find_dir(&self, rel_path: &str) -> Option<u32> {
+        self.find(0, rel_path)
+            .filter(|&id| matches!(self.nodes[id as usize].kind, BuildNodeKind::Dir(_)))
+    }
+
+    /// Returns false when there is no such file.
+    fn make_executable(&mut self, base: u32, rel_path: &str) -> bool {
+        let Some(id) = self.find(base, rel_path) else {
+            return false;
+        };
+        let BuildNodeKind::File { mode, .. } = &mut self.nodes[id as usize].kind else {
+            return false;
+        };
+        *mode = 0o755;
+        true
+    }
+
+    /// Link `.bin/<cmd>` in the `node_modules` the package is in. Keeps a link that is already there.
+    fn insert_bin_link(&mut self, install_path: &str, cmd: &str, rel_target: &str) -> bool {
+        let (bin_dir_path, pkg_rel_from_nm) = match install_path.rsplit_once("/node_modules/") {
+            Some((prefix, tail)) => (format!("{prefix}/node_modules/.bin"), tail),
+            None => (".bin".to_string(), install_path),
+        };
+        let bin_dir_id = self.ensure_dir_path(&bin_dir_path);
+        // Relative symlink target from `.bin/<cmd>` is `../<pkg>/<rel_target>`.
+        let link_target = format!("../{pkg_rel_from_nm}/{rel_target}");
+        self.insert_symlink_if_absent(bin_dir_id, cmd, &link_target)
     }
 
     fn split_parent_and_name(rel_path: &str) -> Option<(&str, &str)> {

@@ -151,7 +151,7 @@ impl CasStore {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
-            .user_agent("npm-mount/0.1.0")
+            .user_agent(concat!("npm-mount/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build HTTP client")?;
 
@@ -263,7 +263,7 @@ impl CasStore {
         // Deduplicate by cache_key across the lockfile.
         let mut unique: Vec<ResolvedPackage> = Vec::new();
         let mut seen = HashSet::new();
-        for p in pkgs {
+        for p in pkgs.iter().filter(|p| !p.bundled) {
             let k = p.cache_key();
             if seen.insert(k) {
                 unique.push(p.clone());

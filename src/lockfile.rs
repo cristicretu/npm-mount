@@ -40,6 +40,9 @@ pub struct ResolvedPackage {
     pub has_bin: bool,
     /// Whether this package was marked optional.
     pub optional: bool,
+    /// Whether it comes inside the tarball of the package it is nested in (`bundleDependencies`).
+    /// It is not downloaded: the version in the lockfile can differ from the one in the tarball.
+    pub bundled: bool,
 }
 
 impl ResolvedPackage {
@@ -398,6 +401,11 @@ pub fn parse_package_lock_json_full(
             .map(String::from)
             .unwrap_or_else(|| default_tarball_url(npmrc.registry_for_package(&name), &name, version));
 
+        // npm writes no `resolved` for these. A package the project itself bundles has one.
+        let bundled = entry.get("resolved").is_none()
+            && entry.get("inBundle").and_then(|v| v.as_bool()).unwrap_or(false)
+            && install_path.contains("/node_modules/");
+
         let integrity = entry
             .get("integrity")
             .and_then(|v| v.as_str())
@@ -415,6 +423,7 @@ pub fn parse_package_lock_json_full(
             bin,
             has_bin,
             optional,
+            bundled,
         });
     }
 
@@ -635,6 +644,11 @@ pub fn parse_bun_lock_full(
         let bin = parse_bin_field(&name, meta.and_then(|m| m.get("bin")));
         let has_bin = !bin.is_empty();
         let install_path = bun_key_to_install_path(key);
+        let bundled = meta
+            .and_then(|m| m.get("bundled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && install_path.contains("/node_modules/");
 
         result.push(ResolvedPackage {
             install_path,
@@ -645,6 +659,7 @@ pub fn parse_bun_lock_full(
             bin,
             has_bin,
             optional: false,
+            bundled,
         });
     }
 
@@ -1014,6 +1029,7 @@ pub fn parse_pnpm_lock_yaml_full(
             bin: BTreeMap::new(),
             has_bin,
             optional,
+            bundled: false,
         });
     }
 

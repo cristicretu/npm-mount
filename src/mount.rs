@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 use tracing::warn;
 
@@ -42,6 +43,9 @@ impl MountOptions {
             "intr".to_string(),
             "timeo=100".to_string(),
             "retrans=3".to_string(),
+            // Keep `timeo` at 10 s. macOS otherwise shortens it to match how fast earlier answers came, and a busy
+            // mount then fails reads after a pause of a few seconds.
+            "dumbtimer".to_string(),
             "noquota".to_string(),
             format!("actimeo={}", self.actimeo),
             format!("port={port}"),
@@ -71,6 +75,7 @@ pub async fn mount_nfs_macos(
     mountpoint: &Path,
     opts: &MountOptions,
 ) -> Result<()> {
+    unmount_leftovers(mountpoint).await?;
     std::fs::create_dir_all(mountpoint).with_context(|| {
         format!(
             "failed to create mountpoint directory {}",
@@ -102,6 +107,56 @@ pub async fn mount_nfs_macos(
     Ok(())
 }
 
+/// Whether an npm-mount mount is on `mountpoint`, dead or alive.
+///
+/// Reads the mount table only: touching the path itself waits for a dead server.
+pub async fn is_npm_mounted(mountpoint: &Path) -> Result<bool> {
+    let resolved = match (mountpoint.parent(), mountpoint.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|_| mountpoint.to_path_buf()),
+        _ => mountpoint.to_path_buf(),
+    };
+    Ok(local_nfs_mounts().await?.iter().any(|(_, mp)| *mp == resolved))
+}
+
+/// Remove what a killed daemon left on `mountpoint`.
+///
+/// Mounting on top of a dead mount works once, but then neither of the two can be unmounted.
+async fn unmount_leftovers(mountpoint: &Path) -> Result<()> {
+    for _ in 0..4 {
+        if !is_npm_mounted(mountpoint).await? {
+            return Ok(());
+        }
+        unmount_macos(mountpoint).await.with_context(|| {
+            format!(
+                "{} is still mounted by an npm-mount daemon that is gone, and macOS won't let go of it. \
+                 Restarting the Mac removes it",
+                mountpoint.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Make the kernel look at a mounted `node_modules` again after its content was swapped.
+///
+/// Attributes are cached for an hour (`actimeo`), so without this every file that was read before
+/// keeps its old content. Removing a name always makes macOS fetch the folder's attributes first,
+/// whatever it has cached; the new mtime then drops the cached names, and everything below is
+/// looked up again under its new id. The name doesn't exist, so nothing is removed.
+pub async fn refresh_mount(mountpoint: &Path) {
+    let probe = mountpoint.join(".npm-mount-refresh");
+    let refresh = tokio::task::spawn_blocking(move || std::fs::remove_file(probe));
+    if tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .is_err()
+    {
+        warn!("{} did not answer a refresh", mountpoint.display());
+    }
+}
+
 /// Cleanly unmount an NFS mountpoint on macOS (falls back to `diskutil unmount [force]`).
 pub async fn unmount_macos(mountpoint: &Path) -> Result<()> {
     // Handle symlink mode cleanup gracefully.
@@ -115,6 +170,7 @@ pub async fn unmount_macos(mountpoint: &Path) -> Result<()> {
 
     let attempts: &[(&str, &[&str])] = &[
         ("/sbin/umount", &[]),
+        ("/sbin/umount", &["-f"]),
         ("/usr/sbin/diskutil", &["unmount"]),
         ("/usr/sbin/diskutil", &["unmount", "force"]),
     ];
@@ -148,7 +204,7 @@ pub async fn unmount_macos(mountpoint: &Path) -> Result<()> {
         }
 
         if idx == 0 {
-            warn!("graceful umount failed ({combined}), retrying with diskutil unmount");
+            warn!("graceful umount failed ({combined}), retrying with force");
         }
         last_err = combined;
     }
@@ -158,6 +214,13 @@ pub async fn unmount_macos(mountpoint: &Path) -> Result<()> {
 
 /// Scan active macOS mounts for any `127.0.0.1:/ws/w-*` or `npm-mount` NFS mounts.
 pub async fn list_active_npm_mounts() -> Result<Vec<(String, PathBuf)>> {
+    let mut mounts = local_nfs_mounts().await?;
+    mounts.retain(|(remote, _)| remote.starts_with("127.0.0.1:/ws/"));
+    Ok(mounts)
+}
+
+/// Every NFS mount served from this computer: `/ws/<name>`, or `/` for the shared one.
+async fn local_nfs_mounts() -> Result<Vec<(String, PathBuf)>> {
     let output = Command::new("/sbin/mount")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -168,7 +231,7 @@ pub async fn list_active_npm_mounts() -> Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
     for line in stdout.lines() {
         // Format: `127.0.0.1:/ws/w-xxxx on /path/to/node_modules (nfs, ...)`
-        if !line.starts_with("127.0.0.1:/ws/") {
+        if !line.starts_with("127.0.0.1:/ws/") && !line.starts_with("127.0.0.1:/ on ") {
             continue;
         }
         let Some((remote, rest)) = line.split_once(" on ") else {

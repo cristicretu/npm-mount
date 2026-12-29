@@ -1,6 +1,6 @@
 {
   "name": "npm-mount-darwin-arm64",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Prebuilt macOS arm64 binary for npm-mount",
   "license": "MIT",
   "repository": {

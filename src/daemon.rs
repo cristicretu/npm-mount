@@ -3,7 +3,7 @@ use crate::lockfile::{
     LockfileKind, parse_lockfile_str_with_hash_and_npmrc, read_and_hash_lockfile,
 };
 use crate::mirror::{SubpackagePlan, detect_primary_mirror_repo, scan_golden_repo};
-use crate::mount::{MountOptions, mount_nfs_macos, unmount_macos};
+use crate::mount::{MountOptions, is_npm_mounted, mount_nfs_macos, refresh_mount, unmount_macos};
 use crate::npmrc::NpmrcConfig;
 use crate::postinstall::{current_node_abi, ensure_built_package, load_allowed_builds};
 use crate::tree::PackageTree;
@@ -695,12 +695,19 @@ async fn handle_attach(
         let mountpoint = project_dir.join("node_modules");
 
         // If already mounted in the same mode, hot-swap in place without unmounting!
-        let already_mounted_same_mode = {
+        let attached_same_mode = {
             let map = state.attached.lock().await;
             map.get(&project_dir)
                 .map(|e| e.is_symlink == symlink_mode)
                 .unwrap_or(false)
         };
+        // Someone may have unmounted it by hand, or deleted the symlink.
+        let already_mounted_same_mode = attached_same_mode
+            && if symlink_mode {
+                mountpoint.is_symlink()
+            } else {
+                is_npm_mounted(&mountpoint).await?
+            };
 
         state.vfs.register_workspace(
             ws_name.clone(),
@@ -768,6 +775,8 @@ async fn handle_attach(
                         let export = format!("/ws/{}", p.ws_name);
                         mount_nfs_macos(nfs_port, &export, &p.mountpoint, &mount_opts).await?;
                     }
+                } else {
+                    refresh_mount(&p.mountpoint).await;
                 }
 
                 // Materialize tiny workspace subpackage symlink dirs if running in monorepo mirror mode.
@@ -864,10 +873,12 @@ async fn sync_one_project(
             let dir_c = project_dir.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || plan_c.materialize_into(&dir_c)).await;
         }
-        state
+        let tree_gen = state
             .vfs
             .hot_swap_workspace(&entry.ws_name, tree.clone())
-            .unwrap_or(1)
+            .unwrap_or(1);
+        refresh_mount(&entry.mountpoint).await;
+        tree_gen
     } else {
         state
             .vfs
@@ -932,17 +943,17 @@ async fn handle_reset_overlay(
     projects: Vec<String>,
     all: bool,
 ) -> (usize, usize, u64) {
-    let ws_names: Vec<String> = {
+    let targets: Vec<AttachedEntry> = {
         let map = state.attached.lock().await;
         if all || projects.is_empty() {
-            map.values().map(|e| e.ws_name.clone()).collect()
+            map.values().cloned().collect()
         } else {
             projects
                 .into_iter()
                 .filter_map(|p| {
                     let pb = PathBuf::from(p);
                     let canon = pb.canonicalize().unwrap_or(pb);
-                    map.get(&canon).map(|e| e.ws_name.clone())
+                    map.get(&canon).cloned()
                 })
                 .collect()
         }
@@ -951,8 +962,9 @@ async fn handle_reset_overlay(
     let mut count = 0usize;
     let mut freed_nodes = 0usize;
     let mut freed_bytes = 0u64;
-    for name in ws_names {
-        if let Some((n, b)) = state.vfs.reset_workspace_overlay(&name) {
+    for entry in targets {
+        if let Some((n, b)) = state.vfs.reset_workspace_overlay(&entry.ws_name) {
+            refresh_mount(&entry.mountpoint).await;
             count += 1;
             freed_nodes += n;
             freed_bytes += b;

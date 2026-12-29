@@ -6,7 +6,7 @@ use npm_mount::lockfile::{
     LockfileKind, ResolvedPackage, matches_platform_constraint, parse_bun_lock,
     parse_package_lock_json, parse_pnpm_lock_yaml, strip_jsonc,
 };
-use npm_mount::tree::PackageTree;
+use npm_mount::tree::{BaseNodeKind, PackageTree};
 use npm_mount::vfs::{NpmMountVfs, SharedNpmMountVfs};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -181,6 +181,7 @@ fn build_synthetic_fixture(cas_dir: &TempDir) -> (Arc<CasStore>, Arc<PackageTree
         bin: bins.clone(),
         has_bin: true,
         optional: false,
+        bundled: false,
     };
 
     let manifest = PackageManifest {
@@ -720,6 +721,9 @@ async fn test_vfs_hot_swap_stale_handles_overlay_preservation_and_spotlight_mark
         .unwrap();
     vfs.write(dep_f, 0, b"keep-me").await.unwrap();
 
+    let file_v1_id = vfs.lookup(pkg_v1_id, &b"index.js".as_slice().into()).await.unwrap();
+    let (open_bytes, _) = vfs.read(file_v1_id, 0, 1024).await.unwrap();
+
     // Hot-swap to tree_v2 WITHOUT unmounting!
     let new_gen = vfs.hot_swap_workspace("ws-hot", tree_v2).unwrap();
     assert_eq!(new_gen, 2);
@@ -730,6 +734,10 @@ async fn test_vfs_hot_swap_stale_handles_overlay_preservation_and_spotlight_mark
     // Old v1 child handle MUST return NFS3ERR_STALE!
     let stale_err = vfs.getattr(pkg_v1_id).await.unwrap_err();
     assert_eq!(stale_err as u32, nfsserve::nfs::nfsstat3::NFS3ERR_STALE as u32);
+
+    // A file that was open before the swap keeps reading what it opened.
+    assert_eq!(vfs.getattr(file_v1_id).await.unwrap().fileid, file_v1_id);
+    assert_eq!(vfs.read(file_v1_id, 0, 1024).await.unwrap().0, open_bytes);
 
     // New monorepo symlink `@acme/shared` -> `../../packages/shared` is live immediately!
     let acme_dir = vfs.lookup(root_id, &b"@acme".as_slice().into()).await.unwrap();
@@ -748,6 +756,89 @@ async fn test_vfs_hot_swap_stale_handles_overlay_preservation_and_spotlight_mark
     assert_eq!(freed_nodes, 2);
     assert_eq!(freed_bytes, 7);
     assert!(vfs.lookup(root_id, &b".vite".as_slice().into()).await.is_err());
+
+    // Every name gets an id it never had, so nothing the kernel cached can come back.
+    let acme_after = vfs.lookup(root_id, &b"@acme".as_slice().into()).await.unwrap();
+    assert_ne!(acme_after, acme_dir);
+    let (vite_new, _) = vfs.mkdir(root_id, &b".vite".as_slice().into()).await.unwrap();
+    assert_ne!(vite_new, vite_dir);
+    assert_ne!(vite_new, dep_f);
+}
+
+#[tokio::test]
+async fn test_swapping_in_the_same_tree_changes_nothing_unless_a_package_was_edited() {
+    let cas_dir = TempDir::new().unwrap();
+    let (cas, tree) = build_synthetic_fixture(&cas_dir);
+    let vfs = NpmMountVfs::new(cas);
+    vfs.register_workspace("ws".into(), "/m/ws".into(), tree.clone());
+    let root_id = vfs.path_to_id(b"/ws/ws").await.unwrap();
+    let pkg_id = vfs.lookup(root_id, &b"demo-pkg".as_slice().into()).await.unwrap();
+    vfs.mkdir(root_id, &b".vite".as_slice().into()).await.unwrap();
+
+    // `up` on a project with a dev server running leaves it alone.
+    vfs.register_workspace("ws".into(), "/m/ws".into(), tree.clone());
+    assert_eq!(vfs.lookup(root_id, &b"demo-pkg".as_slice().into()).await.unwrap(), pkg_id);
+
+    // `up` after deleting a package's files brings them back.
+    vfs.remove(pkg_id, &b"index.js".as_slice().into()).await.unwrap();
+    assert!(vfs.lookup(pkg_id, &b"index.js".as_slice().into()).await.is_err());
+    vfs.register_workspace("ws".into(), "/m/ws".into(), tree);
+    let pkg_after = vfs.lookup(root_id, &b"demo-pkg".as_slice().into()).await.unwrap();
+    assert!(vfs.lookup(pkg_after, &b"index.js".as_slice().into()).await.is_ok());
+}
+
+#[test]
+fn test_bundled_packages_are_marked_and_kept_from_the_parent_tarball() {
+    let bun = r#"{ "lockfileVersion": 1, "packages": {
+        "outer": ["outer@1.0.0", "", {}, "sha512-a"],
+        "outer/inner": ["inner@2.0.0", "", { "bundled": true, "bin": { "inner": "cli.js" } }, "sha512-b"],
+        "outer/plain": ["plain@3.0.0", "", {}, "sha512-c"],
+    } }"#;
+    let npm = r#"{ "lockfileVersion": 3, "packages": {
+        "node_modules/outer": { "version": "1.0.0", "resolved": "https://r/o.tgz", "integrity": "sha512-a" },
+        "node_modules/outer/node_modules/inner": { "version": "2.0.0", "inBundle": true, "bin": { "inner": "cli.js" } },
+        "node_modules/outer/node_modules/plain": { "version": "3.0.0", "resolved": "https://r/p.tgz", "integrity": "sha512-c" },
+        "node_modules/mine": { "version": "4.0.0", "inBundle": true, "resolved": "https://r/m.tgz", "integrity": "sha512-d" }
+    } }"#;
+
+    let file = |path: &str| PackedFile {
+        path: path.to_string(),
+        blake3: String::new(),
+        offset: 0,
+        len: 1,
+        mode: 0o644,
+    };
+    for pkgs in [parse_bun_lock(bun).unwrap(), parse_package_lock_json(npm).unwrap()] {
+        let bundled: Vec<&str> = pkgs
+            .iter()
+            .filter(|p| p.bundled)
+            .map(|p| p.install_path.as_str())
+            .collect();
+        assert_eq!(bundled, ["outer/node_modules/inner"]);
+
+        let outer = pkgs.iter().find(|p| p.name == "outer").unwrap();
+        let manifest = PackageManifest {
+            cache_key: outer.cache_key(),
+            name: "outer".to_string(),
+            version: "1.0.0".to_string(),
+            files: vec![
+                file("index.js"),
+                file("node_modules/inner/package.json"),
+                file("node_modules/inner/cli.js"),
+            ],
+            symlinks: vec![],
+            bins: BTreeMap::new(),
+        };
+        let manifests = HashMap::from([(outer.cache_key(), Arc::new(manifest))]);
+        let tree = PackageTree::build("h".to_string(), &pkgs, &manifests);
+        assert_eq!((tree.package_count, tree.file_count, tree.bin_count), (2, 3, 1));
+
+        let walk = |path: &str| path.split('/').try_fold(0, |dir, name| tree.lookup_child(dir, name));
+        let cli = tree.get(walk("outer/node_modules/inner/cli.js").unwrap()).unwrap();
+        assert!(matches!(cli.kind, BaseNodeKind::File { mode: 0o755, .. }));
+        let link = tree.get(walk("outer/node_modules/.bin/inner").unwrap()).unwrap();
+        assert!(matches!(&link.kind, BaseNodeKind::Symlink { target } if target == "../inner/cli.js"));
+    }
 }
 
 #[tokio::test]

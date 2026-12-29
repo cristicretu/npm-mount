@@ -1,6 +1,6 @@
 [package]
 name = "npm-mount"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Zero-kext localhost NFSv3 virtual node_modules filesystem for parallel agent git worktrees"
 license = "MIT"

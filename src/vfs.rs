@@ -7,7 +7,7 @@ use nfsserve::nfs::{
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,9 @@ const MIRROR_MEM_CACHE_SHARDS: usize = 16;
 const MIRROR_MEM_CACHE_MAX_FILE: u64 = 512 * 1024;
 const MIRROR_MEM_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
+/// How many trees from before a swap each workspace keeps for files that are still open.
+const PREVIOUS_TREES: usize = 4;
+
 pub const ROOT_ID: fileid3 = 1;
 pub const WS_DIR_ID: fileid3 = 2;
 pub const SYM_DIR_ID: fileid3 = 3;
@@ -31,7 +34,7 @@ pub const SYM_DIR_ID: fileid3 = 3;
 //   bit  50     (1 bit):   is_spotlight_marker (hidden 0-byte `.metadata_never_index`)
 //   bit  49     (1 bit):   is_sym_wrapper (`/sym/<ws_name>` dir containing single child `node_modules`)
 //   bits 41..48 (8 bits):  tree_gen (0 for root local_id==0 so mount handle never goes stale;
-//                          current gen for all non-root base nodes so hot-swap returns ESTALE)
+//                          current gen for all non-root base nodes, so a hot-swap changes their ids)
 //   bits 0..40  (41 bits): local_id / ov_seq
 const WS_SHIFT: u32 = 52;
 const OVERLAY_BIT: u64 = 1u64 << 51;
@@ -304,6 +307,15 @@ impl Overlay {
         total
     }
 
+    /// Whether anything inside a package was edited, added or deleted (not just e.g. `.vite/`).
+    fn changes_packages(&self) -> bool {
+        !self.cow_base_files.is_empty()
+            || self
+                .base_dir_deltas
+                .iter()
+                .any(|(&dir, delta)| dir != 0 || !delta.deleted.is_empty())
+    }
+
     fn cleanup_spill_dir(&self) {
         if let Some(ref dir) = self.spill_dir {
             let _ = fs::remove_dir_all(dir);
@@ -336,6 +348,9 @@ pub struct Workspace {
     pub name: String,
     pub mountpoint: String,
     snapshot: RwLock<TreeSnapshot>,
+    /// The trees before the last few swaps. Files a process still has open (a dev server's native
+    /// modules, say) keep reading what they opened, like a deleted file on a local disk.
+    previous: RwLock<VecDeque<TreeSnapshot>>,
     pub has_overlay: AtomicBool,
     overlay: RwLock<Overlay>,
 }
@@ -357,6 +372,7 @@ impl Workspace {
                 tree_gen: 1,
                 mount_time: now_nfstime(),
             }),
+            previous: RwLock::new(VecDeque::new()),
             has_overlay: AtomicBool::new(false),
             overlay: RwLock::new(Overlay::new(spill_dir)),
         }
@@ -367,28 +383,55 @@ impl Workspace {
         self.snapshot.read().clone()
     }
 
+    /// The tree a handle from before a swap belongs to, if it is still kept.
+    fn previous_snap(&self, current: &TreeSnapshot, id: fileid3) -> Option<TreeSnapshot> {
+        let tree_gen = decode_gen(id);
+        if is_overlay_id(id) || local_id_of(id) == 0 || tree_gen == current.tree_gen {
+            return None;
+        }
+        self.previous
+            .read()
+            .iter()
+            .find(|s| s.tree_gen == tree_gen)
+            .cloned()
+    }
+
+    /// Give every node below the root a new id, serving `tree`. The old tree is kept for open files.
+    fn next_generation(&self, tree: Arc<PackageTree>, now: nfstime3) -> u8 {
+        let mut snap = self.snapshot.write();
+        {
+            let mut previous = self.previous.write();
+            previous.push_back(snap.clone());
+            while previous.len() > PREVIOUS_TREES {
+                previous.pop_front();
+            }
+        }
+        snap.tree = tree;
+        snap.tree_gen = snap.tree_gen.checked_add(1).unwrap_or(1);
+        snap.mount_time = now;
+        snap.tree_gen
+    }
+
     /// Atomically hot-swap the immutable `PackageTree` without unmounting.
     ///
-    /// Bumps `tree_gen` (returning `NFS3ERR_STALE` for any old child handles while preserving
-    /// the root mount handle) and retains root-level overlay entries (e.g. `.vite/`, `.cache/`).
+    /// Bumps `tree_gen`, so lookups give new file ids, and retains root-level overlay entries
+    /// (e.g. `.vite/`, `.cache/`). Does nothing when this very tree is served unchanged.
+    ///
+    /// The kernel caches attributes for an hour, so follow this with `mount::refresh_mount`.
     pub fn swap_base(&self, new_tree: Arc<PackageTree>) -> u8 {
-        let now = now_nfstime();
-        let new_gen = {
-            let mut snap = self.snapshot.write();
-            let mut next = snap.tree_gen.wrapping_add(1);
-            if next == 0 {
-                next = 1;
+        let mut ov = self.overlay.write();
+        {
+            let snap = self.snapshot.read();
+            if Arc::ptr_eq(&snap.tree, &new_tree) && !ov.changes_packages() {
+                return snap.tree_gen;
             }
-            snap.tree = new_tree;
-            snap.tree_gen = next;
-            snap.mount_time = now;
-            next
-        };
+        }
+        let now = now_nfstime();
+        let new_gen = self.next_generation(new_tree, now);
 
         // Drop base-node-specific CoW deltas (their local_ids belonged to the previous tree),
         // while keeping root-level overlay additions (such as `.vite` and `.cache`).
         if self.has_overlay.load(Ordering::Acquire) {
-            let mut ov = self.overlay.write();
             ov.cow_base_files.clear();
             let root_delta = ov.base_dir_deltas.remove(&0);
             ov.base_dir_deltas.clear();
@@ -407,16 +450,22 @@ impl Workspace {
     }
 
     /// Clear the per-worktree CoW overlay back to a clean base tree.
+    ///
+    /// Files get new ids, or the kernel would keep serving the changed content it has cached.
+    /// Follow this with `mount::refresh_mount`.
     pub fn reset_overlay(&self) -> (usize, u64) {
         let mut ov = self.overlay.write();
         let nodes = ov.nodes.len() + ov.cow_base_files.len();
         let bytes = ov.byte_size();
         let spill = ov.spill_dir.clone();
         ov.cleanup_spill_dir();
+        let next_ov_seq = ov.next_ov_seq;
         *ov = Overlay::new(spill);
+        // Never hand out an id again: the kernel may still have the old file's content under it.
+        ov.next_ov_seq = next_ov_seq;
         self.has_overlay.store(false, Ordering::Release);
-        let mut snap = self.snapshot.write();
-        snap.mount_time = now_nfstime();
+        let tree = self.snapshot.read().tree.clone();
+        self.next_generation(tree, now_nfstime());
         (nodes, bytes)
     }
 
@@ -708,6 +757,31 @@ impl NpmMountVfs {
             return Err(nfsstat3::NFS3ERR_STALE);
         }
         Ok(local)
+    }
+
+    /// Read from an immutable package file, straight from the CAS or the golden mirror.
+    fn read_base_file(
+        &self,
+        snap: &TreeSnapshot,
+        local: u32,
+        offset: u64,
+        count: u32,
+    ) -> Result<(Vec<u8>, bool), nfsstat3> {
+        let base_node = snap.tree.get(local).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+        match base_node.kind {
+            BaseNodeKind::File {
+                offset: pack_off,
+                size,
+                ..
+            } => self
+                .cas
+                .read_slice(pack_off, size, offset, count)
+                .map_err(|_| nfsstat3::NFS3ERR_IO),
+            BaseNodeKind::MirrorFile { path_idx, size, .. } => {
+                self.read_mirror_slice(&snap.tree, path_idx, size, offset, count)
+            }
+            _ => Err(nfsstat3::NFS3ERR_ISDIR),
+        }
     }
 
     #[inline]
@@ -1329,6 +1403,16 @@ impl NFSFileSystem for NpmMountVfs {
             ));
         }
 
+        if let Some(old) = ws.previous_snap(&snap, id) {
+            let local = local_id_of(id) as u32;
+            let base_node = old.tree.get(local).ok_or(nfsstat3::NFS3ERR_STALE)?;
+            // Only files: a folder from before the swap must be looked up again.
+            if matches!(base_node.kind, BaseNodeKind::Dir { .. }) {
+                return Err(nfsstat3::NFS3ERR_STALE);
+            }
+            return Ok(self.attr_for_base_node(ws_id, &old, local, base_node, None));
+        }
+
         // Lock-free hot path for immutable base nodes.
         if !is_overlay_id(id) && !ws.has_overlay.load(Ordering::Acquire) {
             let local = Self::check_base_gen(&snap, id)?;
@@ -1431,24 +1515,14 @@ impl NFSFileSystem for NpmMountVfs {
         let ws = self.get_workspace(ws_id)?;
         let snap = ws.snap();
 
+        if let Some(old) = ws.previous_snap(&snap, id) {
+            return self.read_base_file(&old, local_id_of(id) as u32, offset, count);
+        }
+
         // Lock-free hot path for immutable base files (mmap CAS or direct golden mirror).
         if !is_overlay_id(id) && !ws.has_overlay.load(Ordering::Acquire) {
             let local = Self::check_base_gen(&snap, id)?;
-            let base_node = snap.tree.get(local).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            return match base_node.kind {
-                BaseNodeKind::File {
-                    offset: pack_off,
-                    size,
-                    ..
-                } => self
-                    .cas
-                    .read_slice(pack_off, size, offset, count)
-                    .map_err(|_| nfsstat3::NFS3ERR_IO),
-                BaseNodeKind::MirrorFile { path_idx, size, .. } => {
-                    self.read_mirror_slice(&snap.tree, path_idx, size, offset, count)
-                }
-                _ => Err(nfsstat3::NFS3ERR_ISDIR),
-            };
+            return self.read_base_file(&snap, local, offset, count);
         }
 
         if is_overlay_id(id) {
@@ -1468,21 +1542,7 @@ impl NFSFileSystem for NpmMountVfs {
             }
         }
 
-        let base_node = snap.tree.get(local).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-        match base_node.kind {
-            BaseNodeKind::File {
-                offset: pack_off,
-                size,
-                ..
-            } => self
-                .cas
-                .read_slice(pack_off, size, offset, count)
-                .map_err(|_| nfsstat3::NFS3ERR_IO),
-            BaseNodeKind::MirrorFile { path_idx, size, .. } => {
-                self.read_mirror_slice(&snap.tree, path_idx, size, offset, count)
-            }
-            _ => Err(nfsstat3::NFS3ERR_ISDIR),
-        }
+        self.read_base_file(&snap, local, offset, count)
     }
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {

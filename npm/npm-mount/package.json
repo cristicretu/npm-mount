@@ -1,6 +1,6 @@
 {
   "name": "npm-mount",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-kext localhost NFSv3 virtual node_modules filesystem for parallel agent git worktrees on macOS",
   "license": "MIT",
   "type": "module",
@@ -45,8 +45,8 @@
     "x64"
   ],
   "optionalDependencies": {
-    "npm-mount-darwin-arm64": "0.1.0",
-    "npm-mount-darwin-x64": "0.1.0"
+    "npm-mount-darwin-arm64": "0.1.1",
+    "npm-mount-darwin-x64": "0.1.1"
   },
   "keywords": [
     "npm",
