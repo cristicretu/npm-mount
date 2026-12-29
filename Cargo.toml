@@ -1,0 +1,43 @@
+[package]
+name = "npm-mount"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-kext localhost NFSv3 virtual node_modules filesystem for parallel agent git worktrees"
+license = "MIT"
+repository = "https://github.com/cristicretu/npm-mount"
+homepage = "https://github.com/cristicretu/npm-mount#readme"
+readme = "README.md"
+keywords = ["npm", "node_modules", "nfs", "filesystem", "macos", "worktree"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "5"
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+libc = "0.2"
+memmap2 = "0.9"
+nfsserve = "0.11.0"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process", "fs", "io-util", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

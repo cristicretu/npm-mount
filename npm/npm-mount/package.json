@@ -1,0 +1,62 @@
+{
+  "name": "npm-mount",
+  "version": "0.1.0",
+  "description": "Zero-kext localhost NFSv3 virtual node_modules filesystem for parallel agent git worktrees on macOS",
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://github.com/cristicretu/npm-mount#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cristicretu/npm-mount.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cristicretu/npm-mount/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "npm-mount": "./bin/npm-mount.js"
+  },
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "bin/",
+    "index.mjs",
+    "index.d.ts",
+    "README.md",
+    "LICENSE",
+    "SKILL.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "optionalDependencies": {
+    "npm-mount-darwin-arm64": "0.1.0",
+    "npm-mount-darwin-x64": "0.1.0"
+  },
+  "keywords": [
+    "npm",
+    "node_modules",
+    "git-worktree",
+    "nfs",
+    "filesystem",
+    "macos",
+    "pnpm",
+    "bun",
+    "ai-agents"
+  ]
+}

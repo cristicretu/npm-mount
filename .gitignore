@@ -1,0 +1,11 @@
+/target
+*.DS_Store
+.npm-mount
+.bench-run
+.monorepo-bench
+npm/platforms/*/bin/
+npm/platforms/*/LICENSE
+npm/npm-mount/README.md
+npm/npm-mount/LICENSE
+npm/npm-mount/SKILL.md
+node_modules/
