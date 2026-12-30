@@ -1,3 +1,5 @@
+<img src=".github/header.webp" alt="npm-mount. One node_modules for every worktree." width="100%">
+
 # npm-mount
 
 Virtual `node_modules` filesystem for macOS over localhost NFSv3. No kernel extensions, no macFUSE, no root.
@@ -179,6 +181,15 @@ Interleaved N=5 warm runs + cold runs on Apple Silicon macOS (`actimeo=3600`, `r
 ```bash
 cargo test --release
 ```
+
+## Curly Stack
+
+npm-mount is one of five small dev tools that all live on localhost. These are the others:
+
+<a href="https://github.com/cristicretu/wt-host"><img src="https://raw.githubusercontent.com/cristicretu/wt-host/main/.github/figure.webp" alt="wt-host" width="150"></a>
+<a href="https://github.com/cristicretu/gh-mount"><img src="https://raw.githubusercontent.com/cristicretu/gh-mount/main/.github/figure.webp" alt="gh-mount" width="150"></a>
+<a href="https://github.com/cristicretu/tab-fs"><img src="https://raw.githubusercontent.com/cristicretu/tab-fs/main/.github/figure.webp" alt="tab-fs" width="150"></a>
+<a href="https://github.com/cristicretu/p2p-localhost"><img src="https://raw.githubusercontent.com/cristicretu/p2p-localhost/main/.github/figure.webp" alt="p2p-localhost" width="150"></a>
 
 ## License
 
