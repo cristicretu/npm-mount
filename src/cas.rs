@@ -308,6 +308,7 @@ impl CasStore {
         for res in results {
             let (manifest, source, deduped, written) = res?;
             match source {
+                IngestSource::Cas => stats.from_cas += 1,
                 IngestSource::BunCache => stats.from_bun_cache += 1,
                 IngestSource::NpmCache => stats.from_npm_cache += 1,
                 IngestSource::Registry => stats.from_registry += 1,
@@ -329,6 +330,31 @@ impl CasStore {
     }
 
     async fn hydrate_one(
+        self: &Arc<Self>,
+        pkg: ResolvedPackage,
+        npmrc: &NpmrcConfig,
+    ) -> Result<(Arc<PackageManifest>, IngestSource, usize, u64)> {
+        let Some(patch) = pkg.patch.clone() else {
+            return self.hydrate_base(pkg, npmrc).await;
+        };
+        let mut raw = pkg.clone();
+        raw.patch = None;
+        let (base, source, deduped, written) = match self.get_package(&raw.cache_key()) {
+            Some(m) => (m, IngestSource::Cas, 0, 0),
+            None => self.hydrate_base(raw, npmrc).await?,
+        };
+        let store = self.clone();
+        let (patched, reused, added) = tokio::task::spawn_blocking(move || {
+            let scratch = patch.apply(&store, &base)
+                .with_context(|| format!("applying patch to {}@{}", pkg.name, pkg.version))?;
+            let unpacked = unpack_from_directory(scratch.path(), &pkg.name)?;
+            store.commit_unpacked(pkg.cache_key(), &pkg, unpacked)
+        })
+        .await??;
+        Ok((patched, source, deduped + reused, written + added))
+    }
+
+    async fn hydrate_base(
         self: &Arc<Self>,
         pkg: ResolvedPackage,
         npmrc: &NpmrcConfig,
@@ -545,6 +571,7 @@ impl CasStore {
 
 #[derive(Debug, Clone, Copy)]
 enum IngestSource {
+    Cas,
     BunCache,
     NpmCache,
     Registry,

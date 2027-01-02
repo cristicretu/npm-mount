@@ -1,7 +1,5 @@
 use crate::cas::CasStore;
-use crate::lockfile::{
-    LockfileKind, parse_lockfile_str_with_hash_and_npmrc, read_and_hash_lockfile,
-};
+use crate::lockfile::{LockfileKind, parse_with_patches, read_and_hash_lockfile};
 use crate::mirror::{SubpackagePlan, detect_primary_mirror_repo, scan_golden_repo};
 use crate::mount::{MountOptions, is_npm_mounted, mount_nfs_macos, refresh_mount, unmount_macos};
 use crate::npmrc::NpmrcConfig;
@@ -513,7 +511,8 @@ async fn resolve_or_build_tree(
     usize,
     usize,
 )> {
-    let (kind, lf_path, content_hash, raw_lf) = read_and_hash_lockfile(project_dir, explicit_lf)?;
+    let (kind, lf_path, mut content_hash, raw_lf) = read_and_hash_lockfile(project_dir, explicit_lf)?;
+    let mut patches = None;
 
     // Check golden-mirror mode (explicit `--mirror` or auto-detected primary git repo with matching lockfile).
     if !no_mirror {
@@ -528,8 +527,13 @@ async fn resolve_or_build_tree(
             let lock_matches = if explicit_mirror.is_some() {
                 true
             } else {
+                // Auto-mirrors also need matching patch inputs, even with identical lockfiles.
+                patches = Some(crate::patches::load(kind, project_dir, &mut content_hash)?);
                 read_and_hash_lockfile(&golden_repo, explicit_lf)
-                    .map(|(_, _, g_hash, _)| g_hash == content_hash)
+                    .and_then(|(g_kind, _, mut g_hash, _)| {
+                        crate::patches::load(g_kind, &golden_repo, &mut g_hash)?;
+                        Ok(g_hash == content_hash)
+                    })
                     .unwrap_or(false)
             };
 
@@ -556,18 +560,23 @@ async fn resolve_or_build_tree(
         }
     }
 
+    let patches = match patches {
+        Some(patches) => patches,
+        None => crate::patches::load(kind, project_dir, &mut content_hash)?,
+    };
     if let Some(cached_tree) = state.vfs.get_cached_tree(&content_hash) {
         let n = cached_tree.package_count;
         return Ok((kind, lf_path, content_hash, cached_tree, None, n, 0, 0));
     }
 
     let npmrc = NpmrcConfig::load_for_project(project_dir);
-    let parsed = parse_lockfile_str_with_hash_and_npmrc(
+    let parsed = parse_with_patches(
         kind,
         lf_path.clone(),
         content_hash.clone(),
         &raw_lf,
         &npmrc,
+        &patches,
     )?;
     let (mut manifests, stats) = state
         .vfs

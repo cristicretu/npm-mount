@@ -1,4 +1,5 @@
 use crate::npmrc::NpmrcConfig;
+use crate::patches::{self, Patch, Patches};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -43,17 +44,21 @@ pub struct ResolvedPackage {
     /// Whether it comes inside the tarball of the package it is nested in (`bundleDependencies`).
     /// It is not downloaded: the version in the lockfile can differ from the one in the tarball.
     pub bundled: bool,
+    pub patch: Option<Patch>,
 }
 
 impl ResolvedPackage {
-    /// Stable cache key identifying the exact immutable package tarball content.
+    /// Stable cache key identifying the tarball and any applied patch.
     pub fn cache_key(&self) -> String {
-        if let Some(ref integ) = self.integrity
-            && !integ.is_empty()
-        {
-            return format!("{}@{}|{}", self.name, self.version, integ);
+        let source = self.integrity.as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.tarball_url);
+        let mut key = format!("{}@{}|{}", self.name, self.version, source);
+        if let Some(patch) = &self.patch {
+            key.push_str("|patch_hash=");
+            key.push_str(&patch.hash);
         }
-        format!("{}@{}|{}", self.name, self.version, self.tarball_url)
+        key
     }
 }
 
@@ -69,7 +74,7 @@ pub struct WorkspaceLink {
 pub struct ParsedLockfile {
     pub kind: LockfileKind,
     pub path: PathBuf,
-    /// Hash of lockfile contents + host platform (used to share `Arc<PackageTree>` across worktrees).
+    /// Hash of lockfile contents + patch inputs + host platform (used to share `Arc<PackageTree>` across worktrees).
     pub content_hash: String,
     pub packages: Vec<ResolvedPackage>,
     /// Monorepo / workspace symlinks pointing to live packages inside the worktree.
@@ -230,7 +235,9 @@ pub fn read_and_hash_lockfile(
 pub fn parse_lockfile_in_dir(project_dir: &Path, explicit: Option<&Path>) -> Result<ParsedLockfile> {
     let npmrc = NpmrcConfig::load_for_project(project_dir);
     let (kind, path, content_hash, raw) = read_and_hash_lockfile(project_dir, explicit)?;
-    parse_lockfile_str_with_hash_and_npmrc(kind, path, content_hash, &raw, &npmrc)
+    let mut hash = content_hash;
+    let patches = patches::load(kind, project_dir, &mut hash)?;
+    parse_with_patches(kind, path, hash, &raw, &npmrc, &patches)
 }
 
 pub fn parse_lockfile_str(kind: LockfileKind, path: PathBuf, raw: &str) -> Result<ParsedLockfile> {
@@ -254,9 +261,22 @@ pub fn parse_lockfile_str_with_hash_and_npmrc(
     raw: &str,
     npmrc: &NpmrcConfig,
 ) -> Result<ParsedLockfile> {
+    let mut hash = content_hash;
+    let patches = patches::load(kind, path.parent().unwrap_or(Path::new(".")), &mut hash)?;
+    parse_with_patches(kind, path, hash, raw, npmrc, &patches)
+}
+
+pub(crate) fn parse_with_patches(
+    kind: LockfileKind,
+    path: PathBuf,
+    content_hash: String,
+    raw: &str,
+    npmrc: &NpmrcConfig,
+    patches: &Patches,
+) -> Result<ParsedLockfile> {
     let (mut packages, workspace_links) = match kind {
         LockfileKind::PackageLockJson => parse_package_lock_json_full(raw, npmrc)?,
-        LockfileKind::PnpmLockYaml => parse_pnpm_lock_yaml_full(raw, npmrc)?,
+        LockfileKind::PnpmLockYaml => parse_pnpm(raw, npmrc, patches)?,
         LockfileKind::BunLock => parse_bun_lock_full(raw, npmrc)?,
     };
 
@@ -424,6 +444,7 @@ pub fn parse_package_lock_json_full(
             has_bin,
             optional,
             bundled,
+            patch: None,
         });
     }
 
@@ -660,6 +681,7 @@ pub fn parse_bun_lock_full(
             has_bin,
             optional: false,
             bundled,
+            patch: None,
         });
     }
 
@@ -672,6 +694,8 @@ pub fn parse_bun_lock_full(
 
 #[derive(Debug, Deserialize)]
 struct PnpmLockRaw {
+    #[serde(default, rename = "patchedDependencies")]
+    patched_dependencies: BTreeMap<String, serde_yaml::Value>,
     #[serde(rename = "lockfileVersion")]
     lockfile_version: Option<serde_yaml::Value>,
     #[serde(default)]
@@ -706,6 +730,7 @@ struct PnpmResolution {
 
 #[derive(Debug, Default, Deserialize)]
 struct PnpmPackageMeta {
+    version: Option<String>,
     #[serde(default)]
     resolution: PnpmResolution,
     #[serde(default)]
@@ -814,6 +839,14 @@ pub fn parse_pnpm_lock_yaml_full(
     raw: &str,
     npmrc: &NpmrcConfig,
 ) -> Result<(Vec<ResolvedPackage>, Vec<WorkspaceLink>)> {
+    parse_pnpm(raw, npmrc, &Patches::new())
+}
+
+fn parse_pnpm(
+    raw: &str,
+    npmrc: &NpmrcConfig,
+    patches: &Patches,
+) -> Result<(Vec<ResolvedPackage>, Vec<WorkspaceLink>)> {
     let lock: PnpmLockRaw =
         serde_yaml::from_str(raw).context("invalid YAML in pnpm-lock.yaml")?;
 
@@ -887,6 +920,10 @@ pub fn parse_pnpm_lock_yaml_full(
                 }
             }
         }
+    }
+
+    if !patches.is_empty() || raw.contains("(patch_hash=") || !lock.patched_dependencies.is_empty() {
+        return virtual_store::resolve(&lock, npmrc, patches, root_deps, links_map);
     }
 
     // Track placed packages by install_path -> (actual_name, base_version, pkg_meta_key, optional)
@@ -1030,6 +1067,7 @@ pub fn parse_pnpm_lock_yaml_full(
             has_bin,
             optional,
             bundled: false,
+            patch: None,
         });
     }
 
@@ -1044,3 +1082,5 @@ pub fn parse_pnpm_lock_yaml_full(
     result.sort_by(|a, b| a.install_path.cmp(&b.install_path));
     Ok((result, links))
 }
+
+mod virtual_store;

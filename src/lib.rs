@@ -4,6 +4,7 @@ pub mod lockfile;
 pub mod mirror;
 pub mod mount;
 pub mod npmrc;
+mod patches;
 pub mod postinstall;
 pub mod tree;
 pub mod vfs;
