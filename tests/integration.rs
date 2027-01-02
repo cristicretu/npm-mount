@@ -182,6 +182,7 @@ fn build_synthetic_fixture(cas_dir: &TempDir) -> (Arc<CasStore>, Arc<PackageTree
         has_bin: true,
         optional: false,
         bundled: false,
+        patch: None,
     };
 
     let manifest = PackageManifest {

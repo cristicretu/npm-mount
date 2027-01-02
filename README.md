@@ -86,6 +86,12 @@ npm-mount stop
 npm-mount clean
 ```
 
+### pnpm patches
+
+CAS mode reads `patchedDependencies` from `pnpm-workspace.yaml` and `pnpm.patchedDependencies` from the root `package.json`. An exact selector such as `@scope/lib@1.2.3` takes precedence over a name-only selector such as `@scope/lib`. Git must be on the daemon’s PATH for the first application of a patch.
+
+Patched projects use pnpm’s `.pnpm` snapshot directories and peer links. The CAS keeps the original package and each patched version separately. After editing a patch, run `npm-mount up --no-mirror .` again to refresh the mount even if the lockfile hasn’t changed. Missing patches and patches that fail to apply stop the attach and identify the package.
+
 ### Daily-driver workflow commands
 
 ```bash

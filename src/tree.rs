@@ -71,6 +71,7 @@ impl PackageTree {
         let mut symlink_count = 0usize;
         let mut bin_count = 0usize;
 
+        let mut virtual_bins = HashMap::new();
         for pkg in packages {
             // Its files came with the tarball of the package around it; only its commands are missing.
             if pkg.bundled {
@@ -118,6 +119,11 @@ impl PackageTree {
                 symlink_count += 1;
             }
 
+            if pkg.install_path.starts_with(".pnpm/") {
+                virtual_bins.insert(pkg.install_path.as_str(), bin_targets);
+                continue;
+            }
+
             // Synthesize `.bin/<cmd>` symlinks in the enclosing `node_modules/.bin/`.
             for (cmd, rel_target) in bin_targets {
                 if builder.insert_bin_link(&pkg.install_path, cmd, rel_target) {
@@ -130,12 +136,32 @@ impl PackageTree {
         // Synthesize monorepo/workspace symlinks pointing back into each worktree's live source tree.
         // e.g. `node_modules/@acme/shared` -> `../../packages/shared`
         for link in workspace_links {
-            let depth = 1 + link.install_path.matches('/').count();
-            let target = format!(
-                "{}{}",
-                "../".repeat(depth),
-                link.target_rel_project.trim_start_matches("./")
-            );
+            let depth = link.install_path.matches('/').count();
+            let target = if let Some(dest) = link.target_rel_project.strip_prefix("node_modules/") {
+                // Keep virtual-store links inside the mount, even in --symlink mode.
+                if let Some(bins) = virtual_bins.get(dest) {
+                    for (cmd, clean) in bins {
+                        if builder.insert_bin_link(&link.install_path, cmd, clean) {
+                            bin_count += 1;
+                            symlink_count += 1;
+                        }
+                    }
+                }
+                if let (Some(src), Some(dst)) = (
+                    link.install_path.strip_prefix(".pnpm/"),
+                    dest.strip_prefix(".pnpm/"),
+                ) {
+                    format!("{}{dst}", "../".repeat(src.matches('/').count()))
+                } else {
+                    format!("{}{dest}", "../".repeat(depth))
+                }
+            } else {
+                format!(
+                    "{}{}",
+                    "../".repeat(depth + 1),
+                    link.target_rel_project.trim_start_matches("./")
+                )
+            };
             builder.insert_symlink(0, &link.install_path, &target);
             symlink_count += 1;
         }
